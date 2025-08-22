@@ -1,0 +1,94 @@
+name: build-test-upload
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ${{ secrets.AWS_REGION }}
+  OIDC_ROLE_ARN: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/${{ secrets.OIDC_ROLE_NAME }}
+  LAMBDA_PROJECT: TelegramListenerLambda/TelegramListenerLambda.csproj
+  ARTIFACT_DIR: artifacts
+  ZIP_NAME: telegram-listener-lambda.zip
+  S3_BUCKET: deployment
+
+jobs:
+  build-test-upload:
+    if: false # to be removed when S3 is actually added
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Cache NuGet
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      # Restore + Build + Test
+      - name: Restore
+        run: dotnet restore $LAMBDA_PROJECT
+      - name: Build (Release)
+        run: dotnet build -c Release $LAMBDA_PROJECT --no-restore
+      - name: Test (if exists)
+        run: |
+          if ls **/*Tests.csproj 1> /dev/null 2>&1; then
+            dotnet test -c Release --no-build --collect:"XPlat Code Coverage"
+          else
+            echo "No test projects found, skipping tests."
+          fi
+
+      # Package Lambda ZIP
+      - name: Install Amazon.Lambda.Tools (local tool)
+        run: |
+          dotnet new tool-manifest || true
+          dotnet tool install Amazon.Lambda.Tools --version 6.*
+      - name: Package Lambda
+        run: |
+          mkdir -p $ARTIFACT_DIR
+          dotnet lambda package \
+            -pl $LAMBDA_PROJECT \
+            -c Release \
+            --framework net8.0 \
+            -o $ARTIFACT_DIR/$ZIP_NAME
+      - name: Upload ZIP as workflow artifact (optional)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP_NAME }}
+          path: ${{ env.ARTIFACT_DIR }}/${{ env.ZIP_NAME }}
+
+      # Skip AWS on fork PRs (secrets are not available)
+      - name: Skip on fork PR
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
+        run: |
+          echo "Fork PR detected — skipping S3 upload."
+          exit 0
+
+      # Configure AWS creds via OIDC
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.OIDC_ROLE_ARN }}
+          role-session-name: gha-lambda-upload
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Upload to S3 bucket "deployment"
+      - name: Upload ZIP to S3
+        run: |
+          aws s3 cp "$ARTIFACT_DIR/$ZIP_NAME" "s3://$S3_BUCKET/$ZIP_NAME" \
+            --metadata "commit_sha=${{ github.sha }},build_number=${{ github.run_number }}"
